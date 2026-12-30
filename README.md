@@ -283,6 +283,8 @@ Claude Desktop, Cursor, Codex, or other stdio MCP clients:
 | `--read-only` | `false` | Hides and blocks mutating tools (allows inspection and text-only OCR) |
 | `--max-file-mb <N>` | `100` | Rejects oversized input files before loading them into memory |
 
+For backward compatibility, omitted read/write roots still allow unrestricted access in the 1.1 series. At startup, Paperbat warns on stderr about each unrestricted, enabled access mode; JSON-RPC responses on stdout are unchanged. Configure explicit roots (and `--read-only` when no writes are needed) before connecting an AI client.
+
 </details>
 
 ## Benchmarks

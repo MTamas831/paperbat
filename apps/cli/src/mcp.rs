@@ -233,6 +233,18 @@ fn read_bounded_line(
 /// Lets AI coding agents (Claude, Codex, Cursor, Antigravity) inspect, read, render, merge,
 /// split, burst, compress, export, compare, audit, and transform local PDFs natively offline.
 pub fn serve_stdio(policy: &McpSecurityPolicy) -> io::Result<()> {
+    // Keep 1.1.x clients backward-compatible, but never silently expose unrestricted paths.
+    // Stdout is reserved for JSON-RPC responses; diagnostics belong on stderr.
+    if policy.read_roots.is_empty() {
+        eprintln!(
+            "Warning: MCP filesystem reads are unrestricted. Set --read-root <DIR> to limit read access."
+        );
+    }
+    if !policy.read_only && policy.write_roots.is_empty() {
+        eprintln!(
+            "Warning: MCP filesystem writes are unrestricted. Set --write-root <DIR> or use --read-only."
+        );
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
