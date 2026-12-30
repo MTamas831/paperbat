@@ -347,6 +347,24 @@ pub fn SettingsModal(
                                         </div>
                                     </label>
 
+                                    <label class="settings-check-row">
+                                        <input
+                                            type="checkbox"
+                                            prop:checked=move || home_prefs.get().high_quality_rendering
+                                            on:change=move |ev| {
+                                                let mut p = home_prefs.get_untracked();
+                                                p.high_quality_rendering = event_target_checked(&ev);
+                                                on_update_home_prefs.run(p);
+                                            }
+                                        />
+                                        <div>
+                                            <strong>{move || i18n.t("settings.high_quality_rendering", "High-quality page rendering")}</strong>
+                                            <span class="settings-hint">
+                                                {move || i18n.t("settings.high_quality_rendering_hint", "Render pages at a higher resolution for sharper text. Uses more memory and may render more slowly.")}
+                                            </span>
+                                        </div>
+                                    </label>
+
                                     <div class="settings-row">
                                         <label for="settings-zoom-select">
                                             {move || i18n.t("settings.default_zoom", "Default zoom")}

@@ -48,6 +48,8 @@ pub struct HomePrefs {
     pub restore_session: bool,
     #[serde(default = "default_zoom_mode")]
     pub default_zoom_mode: String,
+    #[serde(default)]
+    pub high_quality_rendering: bool,
     #[serde(default = "default_print_dpi")]
     pub default_print_dpi: u32,
     #[serde(default)]
@@ -83,10 +85,18 @@ impl Default for HomePrefs {
             recent_view: default_recent_view(),
             restore_session: true,
             default_zoom_mode: default_zoom_mode(),
+            high_quality_rendering: false,
             default_print_dpi: default_print_dpi(),
             default_print_margin_mm: 0,
             show_bottom_bar: true,
         }
+    }
+}
+
+impl HomePrefs {
+    pub fn viewer_render_scale(&self, zoom: f32, dpr: f32) -> f32 {
+        let quality = if self.high_quality_rendering { 2.0 } else { 1.0 };
+        (zoom * dpr * quality).clamp(0.15, 6.0)
     }
 }
 
@@ -651,6 +661,20 @@ mod tests {
         assert!(tool_ids("organize").contains(&"insert_blank"));
         assert!(tool_ids("organize").contains(&"insert_from_file"));
         assert_eq!(tool_ids("ai_spaces"), ["summary", "spaces"]);
+    }
+
+    #[test]
+    fn legacy_viewer_preferences_default_to_balanced_quality() {
+        let prefs: HomePrefs = serde_json::from_str("{}").unwrap();
+        let json = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(json["highQualityRendering"], false);
+        assert_eq!(prefs.viewer_render_scale(1.0, 1.0), 1.0);
+        let high = HomePrefs { high_quality_rendering: true, ..prefs };
+        assert_eq!(high.viewer_render_scale(1.0, 1.0), 2.0);
+        assert_eq!(high.viewer_render_scale(1.0, 2.0), 4.0);
+        assert_eq!(high.viewer_render_scale(4.0, 2.0), 6.0);
+        let roundtrip: HomePrefs = serde_json::from_str(&serde_json::to_string(&high).unwrap()).unwrap();
+        assert!(roundtrip.high_quality_rendering);
     }
 
     #[test]

@@ -805,6 +805,22 @@ fn retained_pixels_total(map: &HashMap<u32, tauri_api::RenderedPage>) -> u64 {
 
 /// Evict retained pages farthest from `anchor_pos` until total retained pixels
 /// fit within `max_pixels`, always keeping at least the active `anchor_src` page.
+// Never carry an old raster into a new render context: a scroll can interrupt
+// the re-render before all visible pages have been updated.
+fn retain_render_context<T>(
+    map: &mut HashMap<u32, T>,
+    pages: &[u32],
+    anchor_pos: usize,
+    radius: usize,
+    context_changed: bool,
+) {
+    if context_changed {
+        map.clear();
+    } else {
+        map.retain(|&page, _| keep_rendered_page(pages, anchor_pos, radius, page));
+    }
+}
+
 fn evict_excess_retained_pages(
     map: &mut HashMap<u32, tauri_api::RenderedPage>,
     unique_pages: &[u32],
@@ -2251,7 +2267,8 @@ pub fn DocumentStudio(
     Effect::new(move |_| {
         let path = tab.with(|t| t.meta.file_path.clone());
         let page_nums: Vec<u32> = pages.with(|list| list.iter().map(|p| p.source_page).collect());
-        let scale = (zoom.get() * viewer_dpr()).clamp(0.15, 6.0);
+        let zoom_value = zoom.get();
+        let scale = home_prefs.with(|p| p.viewer_render_scale(zoom_value, viewer_dpr()));
         // Tracked on purpose: scrolling to another page must reprioritize.
         let anchor_idx = active_index.get();
         let my_gen = render_gen.get_value().wrapping_add(1);
@@ -2288,7 +2305,7 @@ pub fn DocumentStudio(
             RENDER_KEEP_RADIUS
         };
         set_rendered_pages.update(|map| {
-            map.retain(|&page, _| keep_rendered_page(&unique_pages, anchor_pos, keep_radius, page));
+            retain_render_context(map, &unique_pages, anchor_pos, keep_radius, context_changed);
             evict_excess_retained_pages(
                 map,
                 &unique_pages,
@@ -2300,9 +2317,7 @@ pub fn DocumentStudio(
 
         let order: Vec<u32> = render_window_order(&unique_pages, anchor_pos, RENDER_WINDOW_RADIUS)
             .into_iter()
-            .filter(|pnum| {
-                context_changed || rendered_pages.with_untracked(|m| !m.contains_key(pnum))
-            })
+            .filter(|pnum| rendered_pages.with_untracked(|m| !m.contains_key(pnum)))
             .collect();
         set_loading_page.set(order.first() == Some(&anchor_src));
 
@@ -9388,6 +9403,17 @@ pub fn DocumentStudio(
 #[cfg(test)]
 mod render_window_tests {
     use super::{keep_rendered_page, render_window_bounds, render_window_order};
+
+    #[test]
+    fn changing_context_drops_every_stale_raster_even_in_visible_window() {
+        let mut cache = std::collections::HashMap::from([(1, "old"), (2, "old"), (3, "old")]);
+        super::retain_render_context(&mut cache, &[1, 2, 3], 1, 5, true);
+        assert!(cache.is_empty());
+        cache.insert(2, "new");
+        super::retain_render_context(&mut cache, &[1, 2, 3], 2, 5, false);
+        assert_eq!(cache.get(&2), Some(&"new"));
+        assert!(!cache.contains_key(&1));
+    }
 
     fn pages(n: u32) -> Vec<u32> {
         (1..=n).collect()
