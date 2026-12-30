@@ -4189,8 +4189,22 @@ kbd,
 }
 
 .edit-bbox-image {
+  cursor: move;
+  touch-action: none;
   border: 1.5px dashed rgba(168, 85, 247, 0.8);
   background: rgba(168, 85, 247, 0.04);
+}
+
+.existing-image-resize-handle {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 10px;
+  height: 10px;
+  background: #fff;
+  border: 2px solid #a855f7;
+  cursor: nwse-resize;
+  touch-action: none;
 }
 
 .edit-bbox-image:hover,

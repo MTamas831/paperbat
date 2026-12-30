@@ -704,6 +704,61 @@ struct DragInteraction {
     orig: NormalizedRect,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ExistingImageDrag {
+    page: u32,
+    op_index: usize,
+    pointer_id: i32,
+    start: NormPoint,
+    original: NormalizedRect,
+    rect: NormalizedRect,
+    resize: bool,
+}
+
+impl ExistingImageDrag {
+    fn update(&mut self, point: NormPoint) {
+        let dx = point.x - self.start.x;
+        let dy = point.y - self.start.y;
+        let o = self.original;
+        self.rect = if self.resize {
+            let max_w = (1.0 - o.x).max(0.0);
+            let max_h = (1.0 - o.y).max(0.0);
+            NormalizedRect {
+                width: (o.width + dx).clamp(0.005_f32.min(max_w), max_w),
+                height: (o.height + dy).clamp(0.005_f32.min(max_h), max_h),
+                ..o
+            }
+        } else {
+            NormalizedRect {
+                x: (o.x + dx).clamp(0.0, (1.0 - o.width).max(0.0)),
+                y: (o.y + dy).clamp(0.0, (1.0 - o.height).max(0.0)),
+                ..o
+            }
+        };
+    }
+}
+
+#[cfg(test)]
+mod image_drag_tests {
+    use super::*;
+
+    #[test]
+    fn image_drag_clamps_move_and_resize_to_page() {
+        let original = NormalizedRect { x: 0.2, y: 0.2, width: 0.3, height: 0.3 };
+        let mut drag = ExistingImageDrag { page: 1, op_index: 0, pointer_id: 1, start: NormPoint { x: 0.2, y: 0.2 }, original, rect: original, resize: false };
+        drag.update(NormPoint { x: 1.0, y: 1.0 });
+        assert!((drag.rect.x - 0.7).abs() < 1e-6);
+        assert!((drag.rect.y - 0.7).abs() < 1e-6);
+        assert_eq!(drag.rect.width, original.width);
+        drag.resize = true;
+        drag.update(NormPoint { x: 1.0, y: 1.0 });
+        assert_eq!(drag.rect.x, original.x);
+        assert!((drag.rect.width - 0.8).abs() < 1e-6);
+        drag.update(NormPoint { x: 0.0, y: 0.0 });
+        assert!(drag.rect.width > 0.0);
+    }
+}
+
 /// Radius of the active render window around the current page.
 const RENDER_WINDOW_RADIUS: usize = 5;
 /// Radius of retained page images around the current page (eviction hysteresis).
@@ -1138,6 +1193,7 @@ pub fn DocumentStudio(
     let (selected_text_block, set_selected_text_block) = signal::<Option<EditableTextBlock>>(None);
     let (selected_image_block, set_selected_image_block) =
         signal::<Option<EditableImageBlock>>(None);
+    let (image_drag, set_image_drag) = signal::<Option<ExistingImageDrag>>(None);
     let (edit_block_value, set_edit_block_value) = signal(String::new());
     let (edit_block_font_size, set_edit_block_font_size) = signal::<f32>(12.0);
     let (edit_block_font_family, set_edit_block_font_family) = signal("original".to_string());
@@ -1402,9 +1458,8 @@ pub fn DocumentStudio(
             });
         } else {
             let target_page = annot.page;
-            let found_idx = pages.with_untracked(|list| {
-                list.iter().position(|p| p.source_page == target_page)
-            });
+            let found_idx =
+                pages.with_untracked(|list| list.iter().position(|p| p.source_page == target_page));
             if let Some(idx) = found_idx {
                 programmatic_scroll_until.set_value(js_sys::Date::now() + 450.0);
                 set_active_index.set(idx);
@@ -1447,10 +1502,8 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit.run((
-                        out,
-                        i18n.t("studio.comments.updated", "Updated comment"),
-                    )),
+                    Ok(()) => on_apply_edit
+                        .run((out, i18n.t("studio.comments.updated", "Updated comment"))),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -1507,10 +1560,8 @@ pub fn DocumentStudio(
                             if focused_annot_id.get_untracked().as_deref() == Some(id.as_str()) {
                                 set_focused_annot_id.try_set(None);
                             }
-                            on_apply_edit.run((
-                                out,
-                                i18n.t("studio.comments.deleted", "Deleted comment"),
-                            ));
+                            on_apply_edit
+                                .run((out, i18n.t("studio.comments.deleted", "Deleted comment")));
                         }
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
@@ -1818,6 +1869,7 @@ pub fn DocumentStudio(
         set_quick_mode.set(mode);
         set_selected_text_block.set(None);
         set_selected_image_block.set(None);
+        set_image_drag.set(None);
         match mode {
             QuickMode::Comment => {
                 set_left_open.set(true);
@@ -1996,6 +2048,7 @@ pub fn DocumentStudio(
             set_editable_content.set(None);
             set_selected_text_block.set(None);
             set_selected_image_block.set(None);
+            set_image_drag.set(None);
             set_edit_block_pos_override.set(None);
             set_popover_offset.set((0.0, 0.0));
             set_split_spec.set(format!("1-{}", page_count.clamp(1, 2)));
@@ -2374,6 +2427,7 @@ pub fn DocumentStudio(
         inspect_gen.set_value(my_gen);
         set_selected_text_block.set(None);
         set_selected_image_block.set(None);
+        set_image_drag.set(None);
 
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::inspect_page_elements(&path, page_num).await {
@@ -2562,6 +2616,7 @@ pub fn DocumentStudio(
                     }
                     set_selected_text_block.set(None);
                     set_selected_image_block.set(None);
+                    set_image_drag.set(None);
                     place_image(img_path, visible_page_center());
                 }
                 Ok(None) => on_status.run((
@@ -2908,6 +2963,7 @@ pub fn DocumentStudio(
                 set_quick_mode.set(QuickMode::Select);
                 set_selected_text_block.set(None);
                 set_selected_image_block.set(None);
+                set_image_drag.set(None);
                 set_pending_sig.set(None);
                 set_pending_sig_aspect.set(None);
                 set_pending_insert_image.set(None);
@@ -3167,6 +3223,111 @@ pub fn DocumentStudio(
         Some(NormPoint { x, y })
     };
 
+    // Existing image edits use an outline preview and commit once on pointer-up.
+    let start_existing_image_drag = move |ev: leptos::ev::PointerEvent,
+                                          img: EditableImageBlock,
+                                          resize: bool| {
+        ev.stop_propagation();
+        if ev.button() != 0 || busy.get_untracked() || current_rotate_delta.get_untracked() != 0 {
+            return;
+        }
+        let Some(start) = get_norm_point(ev.client_x(), ev.client_y()) else {
+            return;
+        };
+        let Some(el) = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        if el.set_pointer_capture(ev.pointer_id()).is_err() {
+            return;
+        }
+        ev.prevent_default();
+        let original = NormalizedRect {
+            x: img.x,
+            y: img.y,
+            width: img.width,
+            height: img.height,
+        };
+        set_selected_text_block.set(None);
+        set_selected_image_block.set(Some(img.clone()));
+        set_image_drag.set(Some(ExistingImageDrag {
+            page: current_source_page.get_untracked(),
+            op_index: img.op_index,
+            pointer_id: ev.pointer_id(),
+            start,
+            original,
+            rect: original,
+            resize,
+        }));
+    };
+    let move_existing_image_drag = move |ev: leptos::ev::PointerEvent| {
+        let Some(mut drag) = image_drag.get_untracked() else {
+            return;
+        };
+        if drag.pointer_id != ev.pointer_id() {
+            return;
+        }
+        ev.stop_propagation();
+        if let Some(point) = get_norm_point(ev.client_x(), ev.client_y()) {
+            drag.update(point);
+            set_image_drag.set(Some(drag));
+        }
+    };
+    let finish_existing_image_drag = move |ev: leptos::ev::PointerEvent| {
+        let Some(mut drag) = image_drag.get_untracked() else {
+            return;
+        };
+        if drag.pointer_id != ev.pointer_id() {
+            return;
+        }
+        ev.stop_propagation();
+        set_image_drag.set(None);
+        if let Some(point) = get_norm_point(ev.client_x(), ev.client_y()) {
+            drag.update(point);
+        }
+        if drag.page != current_source_page.get_untracked()
+            || busy.get_untracked()
+            || current_rotate_delta.get_untracked() != 0
+            || drag.rect == drag.original
+        {
+            return;
+        }
+        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("move-img").await {
+                Ok(out) => match tauri_api::reposition_pdf_image(
+                    &path,
+                    drag.page,
+                    drag.op_index,
+                    drag.rect,
+                    &out,
+                )
+                .await
+                {
+                    Ok(()) => on_apply_edit.run((
+                        out,
+                        i18n.t(
+                            "studio.status.repositioned_image",
+                            "Repositioned embedded image",
+                        ),
+                    )),
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+    let cancel_existing_image_drag = move |ev: leptos::ev::PointerEvent| {
+        if image_drag.with_untracked(|d| d.is_some_and(|d| d.pointer_id == ev.pointer_id())) {
+            ev.stop_propagation();
+            set_image_drag.set(None);
+        }
+    };
+
     // Draggable & Corner-Resizable Overlay Pointer Handlers
     let start_overlay_drag = move |ev: leptos::ev::PointerEvent, kind: DragKind| {
         ev.stop_propagation();
@@ -3328,6 +3489,7 @@ pub fn DocumentStudio(
             QuickMode::EditContent => {
                 set_selected_text_block.set(None);
                 set_selected_image_block.set(None);
+                set_image_drag.set(None);
             }
             QuickMode::Highlight
             | QuickMode::Redact
@@ -4191,6 +4353,7 @@ pub fn DocumentStudio(
             return;
         };
         set_selected_image_block.set(None);
+        set_image_drag.set(None);
         let path = tab.with_untracked(|t| t.meta.file_path.clone());
         let page = current_source_page.get_untracked();
         set_busy.set(true);
@@ -6893,6 +7056,7 @@ pub fn DocumentStudio(
                                     set_quick_mode.set(QuickMode::Select);
                                     set_selected_text_block.set(None);
                                     set_selected_image_block.set(None);
+        set_image_drag.set(None);
                                     set_pending_sig.set(None);
                                     set_pending_sig_aspect.set(None);
                                     set_pending_insert_image.set(None);
@@ -7175,32 +7339,32 @@ pub fn DocumentStudio(
                                                             }
                                                             let img_boxes = content.image_blocks.into_iter().map(|img| {
                                                                 let op_idx = img.op_index;
-                                                                let img_for_click = img.clone();
-                                                                let style_str = format!(
-                                                                    "left:{}%;top:{}%;width:{}%;height:{}%",
-                                                                    img.x * 100.0,
-                                                                    img.y * 100.0,
-                                                                    img.width * 100.0,
-                                                                    img.height * 100.0
-                                                                );
+                                                                let img_for_drag = img.clone();
+                                                                let img_for_resize = img.clone();
+                                                                let original = NormalizedRect { x: img.x, y: img.y, width: img.width, height: img.height };
+                                                                let selected = move || selected_image_block.with(|s| s.as_ref().map(|b| b.op_index) == Some(op_idx));
                                                                 let xobj_name = img.xobject_name.clone();
                                                                 view! {
                                                                     <div
-                                                                        class=move || {
-                                                                            if selected_image_block.with(|s| s.as_ref().map(|b| b.op_index) == Some(op_idx)) {
-                                                                                "edit-bbox edit-bbox-image selected"
-                                                                            } else {
-                                                                                "edit-bbox edit-bbox-image"
-                                                                            }
+                                                                        class=move || if selected() { "edit-bbox edit-bbox-image selected" } else { "edit-bbox edit-bbox-image" }
+                                                                        style=move || {
+                                                                            let r = image_drag.with(|d| d.filter(|d| d.op_index == op_idx && d.page == src_page).map(|d| d.rect)).unwrap_or(original);
+                                                                            format!("left:{}%;top:{}%;width:{}%;height:{}%", r.x*100.0,r.y*100.0,r.width*100.0,r.height*100.0)
                                                                         }
-                                                                        style=style_str
-                                                                        title=move || i18n.tf("studio.bbox_img_title", "Click to replace or delete image ({name})", &[("name", &xobj_name)])
-                                                                        on:click=move |ev: leptos::ev::MouseEvent| {
-                                                                            ev.stop_propagation();
-                                                                            set_selected_text_block.set(None);
-                                                                            set_selected_image_block.set(Some(img_for_click.clone()));
-                                                                        }
-                                                                    />
+                                                                        title=move || i18n.tf("studio.bbox_img_move_title", "Drag to move, use the corner to resize ({name})", &[("name", &xobj_name)])
+                                                                        on:pointerdown=move |ev| start_existing_image_drag(ev, img_for_drag.clone(), false)
+                                                                        on:pointermove=move_existing_image_drag
+                                                                        on:pointerup=finish_existing_image_drag
+                                                                        on:pointercancel=cancel_existing_image_drag
+                                                                        on:lostpointercapture=cancel_existing_image_drag
+                                                                        on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()
+                                                                    >
+                                                                        <div
+                                                                            class="existing-image-resize-handle"
+                                                                            style:display=move || if selected() && !busy.get() { "block" } else { "none" }
+                                                                            on:pointerdown=move |ev| start_existing_image_drag(ev, img_for_resize.clone(), true)
+                                                                        />
+                                                                    </div>
                                                                 }
                                                             }).collect_view();
 
@@ -7298,6 +7462,7 @@ pub fn DocumentStudio(
                                                                             ev.stop_propagation();
                                                                             if !is_sel() {
                                                                                 set_selected_image_block.set(None);
+        set_image_drag.set(None);
                                                                                 set_edit_block_value.set(tb_for_click.text.clone());
                                                                                 set_edit_block_font_size.set(tb_for_click.font_size);
                                                                                 set_edit_block_font_family.set("original".to_string());

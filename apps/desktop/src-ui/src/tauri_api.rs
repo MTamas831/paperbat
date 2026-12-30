@@ -1742,6 +1742,16 @@ pub async fn replace_pdf_image(
     .await
 }
 
+pub async fn reposition_pdf_image(
+    input: &str,
+    page: u32,
+    op_index: usize,
+    rect: NormalizedRect,
+    output: &str,
+) -> Result<(), String> {
+    tauri_invoke_unit("cmd_reposition_pdf_image", &serde_json::json!({"input": input, "page": page, "opIndex": op_index, "rect": rect, "output": output})).await
+}
+
 pub async fn delete_pdf_image(
     input: &str,
     page: u32,

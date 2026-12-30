@@ -225,6 +225,24 @@ pub(crate) fn mat_point(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
 }
 
+fn image_bounds(matrix: [f32; 6]) -> [f32; 4] {
+    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for (x, y) in corners {
+        let (x, y) = mat_point(matrix, x, y);
+        bounds[0] = bounds[0].min(x);
+        bounds[1] = bounds[1].min(y);
+        bounds[2] = bounds[2].max(x);
+        bounds[3] = bounds[3].max(y);
+    }
+    bounds
+}
+
 /// Strip a 6-uppercase-letter PDF font subset prefix like `ABCDEE+TimesNewRomanPSMT`.
 fn clean_base_font_name(raw: &str) -> String {
     let bytes = raw.as_bytes();
@@ -1248,16 +1266,8 @@ fn inspect_page_internal(
                 if let Some(Ok(name_bytes)) = op.operands.first().map(Object::as_name) {
                     let xname = String::from_utf8_lossy(name_bytes).to_string();
                     if image_xobjects.contains(&xname) {
-                        let (x0, y0) = mat_point(gs.ctm, 0.0, 0.0);
-                        let (x1, y1) = mat_point(gs.ctm, 1.0, 1.0);
-                        let (nx, ny, nw, nh) = pdf_rect_to_norm(
-                            x0.min(x1),
-                            y0.min(y1),
-                            x0.max(x1),
-                            y0.max(y1),
-                            vb,
-                            rotation,
-                        );
+                        let [x0, y0, x1, y1] = image_bounds(gs.ctm);
+                        let (nx, ny, nw, nh) = pdf_rect_to_norm(x0, y0, x1, y1, vb, rotation);
                         image_blocks.push(EditableImageBlock {
                             op_index: idx,
                             xobject_name: xname,
@@ -3051,6 +3061,144 @@ pub fn replace_pdf_image(
             .insert(target_obj_id, Object::Stream(Stream::new(new_dict, jpeg)));
     }
 
+    crate::save_doc_atomic(&mut doc, output)?;
+    Ok(())
+}
+
+/// Move/resize one existing direct image drawing without modifying its XObject data or z-order.
+/// The target rectangle is in displayed-page coordinates, including CropBox and rotation.
+pub fn reposition_pdf_image(
+    input: &Path,
+    page_1based: u32,
+    op_index: usize,
+    rect: crate::NormalizedRect,
+    output: &Path,
+) -> Result<()> {
+    if ![rect.x, rect.y, rect.width, rect.height]
+        .iter()
+        .all(|v| v.is_finite())
+        || rect.x < 0.0
+        || rect.y < 0.0
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+        || rect.x + rect.width > 1.000001
+        || rect.y + rect.height > 1.000001
+    {
+        return Err(PdfError::InvalidInput(
+            "Image rectangle must be inside the displayed page".into(),
+        ));
+    }
+    let mut doc = crate::load::document(input)?;
+    let pages = doc.get_pages();
+    let page_id = *pages.get(&page_1based).ok_or(PdfError::PageOutOfRange {
+        page: page_1based,
+        total: pages.len() as u32,
+    })?;
+    let mut content = doc.get_and_decode_page_content(page_id)?;
+    let invalid_op = || {
+        PdfError::InvalidInput(format!(
+            "Operation {op_index} is not a direct image drawing"
+        ))
+    };
+    let op = content
+        .operations
+        .get(op_index)
+        .filter(|op| op.operator == "Do")
+        .ok_or_else(invalid_op)?;
+    let name = op
+        .operands
+        .first()
+        .and_then(|o| o.as_name().ok())
+        .ok_or_else(invalid_op)?;
+    let resources = page_resources(&doc, page_id);
+    let is_image = resources
+        .get(b"XObject")
+        .ok()
+        .and_then(|o| resolve_obj(&doc, o))
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(name).ok())
+        .and_then(|o| resolve_obj(&doc, o))
+        .and_then(|o| o.as_stream().ok())
+        .and_then(|st| st.dict.get(b"Subtype").ok())
+        .and_then(|o| o.as_name().ok())
+        == Some(b"Image");
+    if !is_image {
+        return Err(invalid_op());
+    }
+    let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut stack = Vec::new();
+    for op in &content.operations[..op_index] {
+        match op.operator.as_str() {
+            "q" => stack.push(ctm),
+            "Q" => {
+                if let Some(previous) = stack.pop() {
+                    ctm = previous;
+                }
+            }
+            "cm" => {
+                let m: Vec<f32> = op.operands.iter().filter_map(num_from_obj).collect();
+                if let Ok(matrix) = <[f32; 6]>::try_from(m) {
+                    ctm = mat_mul(ctm, matrix);
+                }
+            }
+            _ => {}
+        }
+    }
+    let [a, b, c, d, e, f] = ctm;
+    let det = a * d - b * c;
+    let [x0, y0, x1, y1] = image_bounds(ctm);
+    if !det.is_finite() || det.abs() < 1e-8 || x1 <= x0 || y1 <= y0 {
+        return Err(PdfError::InvalidInput("Image transform is singular".into()));
+    }
+    let target = norm_rect_to_pdf(
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        page_visible_box(&doc, page_id),
+        page_rotation(&doc, page_id),
+    );
+    let sx = (target[2] - target[0]) / (x1 - x0);
+    let sy = (target[3] - target[1]) / (y1 - y0);
+    // Convert user-space bounding-box transform to the current local graphics state.
+    let inverse = [
+        d / det,
+        -b / det,
+        -c / det,
+        a / det,
+        (c * f - d * e) / det,
+        (b * e - a * f) / det,
+    ];
+    let adjusted = mat_mul(
+        inverse,
+        mat_mul(
+            [sx, 0.0, 0.0, sy, target[0] - sx * x0, target[1] - sy * y0],
+            ctm,
+        ),
+    );
+    if !adjusted.iter().all(|v| v.is_finite()) {
+        return Err(PdfError::InvalidInput(
+            "Image transform is not finite".into(),
+        ));
+    }
+    // q/cm/Do/Q changes only this drawing; shared image resources and surrounding operations stay untouched.
+    let draw = content.operations[op_index].clone();
+    content.operations.splice(
+        op_index..=op_index,
+        [
+            Operation::new("q", vec![]),
+            Operation::new(
+                "cm",
+                adjusted
+                    .into_iter()
+                    .map(|value| Object::Real(f64::from(value)))
+                    .collect(),
+            ),
+            draw,
+            Operation::new("Q", vec![]),
+        ],
+    );
+    doc.change_page_content(page_id, content.encode()?)?;
     crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }

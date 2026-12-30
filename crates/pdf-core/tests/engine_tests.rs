@@ -1562,3 +1562,90 @@ fn ocr_language_validation_uses_installed_languages() {
     .unwrap();
     assert!(old.engine_languages.is_empty());
 }
+
+#[test]
+fn reposition_image_keeps_other_content_and_moves_only_selected_instance() {
+    let dir = temp_dir("move_image");
+    let original = dir.join("original.pdf");
+    let png = dir.join("image.png");
+    let first = dir.join("first.pdf");
+    let second = dir.join("second.pdf");
+    let output = dir.join("moved.pdf");
+    create_sample_pdf(&original, 1).unwrap();
+    RgbaImage::from_pixel(50, 30, Rgba([255, 0, 0, 255]))
+        .save(&png)
+        .unwrap();
+    let a = NormalizedRect {
+        x: 0.1,
+        y: 0.25,
+        width: 0.2,
+        height: 0.15,
+    };
+    let b = NormalizedRect {
+        x: 0.6,
+        y: 0.6,
+        width: 0.2,
+        height: 0.15,
+    };
+    insert_image_on_page(&original, 1, &png, a, &first).unwrap();
+    insert_image_on_page(&first, 1, &png, b, &second).unwrap();
+    let before = inspect_page_elements(&second, 1).unwrap();
+    assert_eq!(before.image_blocks.len(), 2);
+    let selected = before
+        .image_blocks
+        .iter()
+        .find(|img| (img.x - 0.1).abs() < 0.01)
+        .unwrap();
+    let other = before
+        .image_blocks
+        .iter()
+        .find(|img| img.op_index != selected.op_index)
+        .unwrap();
+    let target = NormalizedRect {
+        x: 0.3,
+        y: 0.4,
+        width: 0.25,
+        height: 0.2,
+    };
+    pdf_core::reposition_pdf_image(&second, 1, selected.op_index, target, &output).unwrap();
+    let after = inspect_page_elements(&output, 1).unwrap();
+    assert_eq!(after.image_blocks.len(), 2);
+    let moved = after
+        .image_blocks
+        .iter()
+        .find(|img| (img.x - target.x).abs() < 0.01)
+        .unwrap();
+    assert!((moved.y - target.y).abs() < 0.01);
+    assert!((moved.width - target.width).abs() < 0.01);
+    assert!((moved.height - target.height).abs() < 0.01);
+    assert!(
+        after
+            .image_blocks
+            .iter()
+            .any(|img| (img.x - other.x).abs() < 0.01
+                && (img.y - other.y).abs() < 0.01
+                && (img.width - other.width).abs() < 0.01
+                && (img.height - other.height).abs() < 0.01)
+    );
+    assert_eq!(
+        extract_text(&second, None).unwrap(),
+        extract_text(&output, None).unwrap()
+    );
+    let rendered = render_page_png(&output, 1, 1.0).unwrap();
+    let image = image::load_from_memory(&rendered.png_bytes)
+        .unwrap()
+        .to_rgb8();
+    let moved_center = image.get_pixel(
+        (rendered.width as f32 * 0.4) as u32,
+        (rendered.height as f32 * 0.5) as u32,
+    );
+    assert!(moved_center[0] > 220 && moved_center[1] < 40 && moved_center[2] < 40);
+    let old_center = image.get_pixel(
+        (rendered.width as f32 * 0.2) as u32,
+        (rendered.height as f32 * 0.32) as u32,
+    );
+    assert!(old_center[1] > 220 && old_center[2] > 220);
+    let bad = NormalizedRect { x: 0.95, ..target };
+    assert!(pdf_core::reposition_pdf_image(&second, 1, selected.op_index, bad, &output).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
