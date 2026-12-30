@@ -152,6 +152,24 @@ fn search_handles_unicode_case_expansion_without_panic() {
 }
 
 #[test]
+fn search_returns_distinct_contexts_for_repeated_unicode_matches() {
+    let path = temp_path("unicode_search_contexts.pdf");
+    write_unicode_pdf(&path, "İSTANBUL north. İstanbul south.");
+    let hits = search_text(&path, "i\u{0307}stanbul").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].match_count, 2);
+    let value = serde_json::to_value(&hits[0]).unwrap();
+    let contexts = value["matches"]
+        .as_array()
+        .expect("individual contexts per match");
+    assert_eq!(contexts.len(), 2);
+    assert_eq!(contexts[0]["matched"], "İSTANBUL");
+    assert_eq!(contexts[1]["matched"], "İstanbul");
+    assert!(contexts[0]["after"].as_str().unwrap().contains("north"));
+    assert!(contexts[1]["after"].as_str().unwrap().contains("south"));
+}
+
+#[test]
 fn encrypted_pdf_reports_password_required_and_metadata() {
     let plain = temp_path("plain_enc.pdf");
     let enc = temp_path("encrypted.pdf");

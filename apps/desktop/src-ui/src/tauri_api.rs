@@ -258,10 +258,19 @@ pub struct UpdateProgress {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchMatch {
+    pub before: String,
+    pub matched: String,
+    pub after: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub page_number: u32,
     pub snippet: String,
     pub match_count: usize,
+    #[serde(default)]
+    pub matches: Vec<SearchMatch>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

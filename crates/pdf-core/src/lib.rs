@@ -121,7 +121,7 @@ pub use forms_bookmarks::{
     read_image_preview_png, split_pdf_by_bookmarks,
 };
 pub use inspect::{
-    PageInfo, PdfMetadata, SearchHit, extract_text, inspect_pdf, inspect_pdf_unlocked,
+    PageInfo, PdfMetadata, SearchHit, SearchMatch, extract_text, inspect_pdf, inspect_pdf_unlocked,
     requires_password, search_text, unlock_pdf,
 };
 #[cfg(feature = "ocr")]

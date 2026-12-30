@@ -779,6 +779,48 @@ fn strip_pdf_ext(name: &str) -> String {
     }
 }
 
+fn highlighted_text_parts(text: &str, terms: &[String]) -> Vec<(String, bool)> {
+    let mut ranges: Vec<(usize, usize)> = terms
+        .iter()
+        .filter(|term| !term.is_empty())
+        .flat_map(|term| {
+            text.match_indices(term)
+                .map(|(start, hit)| (start, start + hit.len()))
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut parts = Vec::new();
+    let mut pos = 0;
+    for (start, end) in ranges {
+        if end <= pos {
+            continue;
+        }
+        if start > pos {
+            parts.push((text[pos..start].to_string(), false));
+        }
+        parts.push((text[start.max(pos)..end].to_string(), true));
+        pos = end;
+    }
+    if pos < text.len() {
+        parts.push((text[pos..].to_string(), false));
+    }
+    parts
+}
+
+#[cfg(test)]
+mod search_highlight_tests {
+    use super::highlighted_text_parts;
+
+    #[test]
+    fn marks_all_matches_and_preserves_original_text() {
+        let text = "İstanbul — İstanbul & <here>";
+        let terms = vec!["İstanbul".to_string(), "İstanbul".to_string()];
+        let parts = highlighted_text_parts(text, &terms);
+        assert_eq!(parts.iter().filter(|(_, marked)| *marked).count(), 2);
+        assert_eq!(parts.iter().map(|(part, _)| part.as_str()).collect::<String>(), text);
+    }
+}
+
 fn css_font_family(family: &str) -> &'static str {
     match family {
         "serif" => "'Times New Roman', Times, Georgia, serif",
@@ -1402,9 +1444,8 @@ pub fn DocumentStudio(
             });
         } else {
             let target_page = annot.page;
-            let found_idx = pages.with_untracked(|list| {
-                list.iter().position(|p| p.source_page == target_page)
-            });
+            let found_idx =
+                pages.with_untracked(|list| list.iter().position(|p| p.source_page == target_page));
             if let Some(idx) = found_idx {
                 programmatic_scroll_until.set_value(js_sys::Date::now() + 450.0);
                 set_active_index.set(idx);
@@ -1447,10 +1488,8 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit.run((
-                        out,
-                        i18n.t("studio.comments.updated", "Updated comment"),
-                    )),
+                    Ok(()) => on_apply_edit
+                        .run((out, i18n.t("studio.comments.updated", "Updated comment"))),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -1507,10 +1546,8 @@ pub fn DocumentStudio(
                             if focused_annot_id.get_untracked().as_deref() == Some(id.as_str()) {
                                 set_focused_annot_id.try_set(None);
                             }
-                            on_apply_edit.run((
-                                out,
-                                i18n.t("studio.comments.deleted", "Deleted comment"),
-                            ));
+                            on_apply_edit
+                                .run((out, i18n.t("studio.comments.deleted", "Deleted comment")));
                         }
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
@@ -1954,6 +1991,7 @@ pub fn DocumentStudio(
             let page_count = current.meta.page_count;
             set_pages.set(new_pages);
             set_dirty_order.set(false);
+            set_search_hits.set(Vec::new());
             if tab_changed {
                 pending_zoom_anchor.set_value(None);
                 if let Some(raf_id) = zoom_anchor_raf_id.get_value() {
@@ -1964,7 +2002,6 @@ pub fn DocumentStudio(
                 }
                 set_active_index.set(0);
                 set_rendered_pages.set(HashMap::new());
-                set_search_hits.set(Vec::new());
                 set_compare_report.set(None);
                 set_meta_title.set(current.meta.title.clone().unwrap_or_default());
                 set_meta_author.set(current.meta.author.clone().unwrap_or_default());
@@ -3407,6 +3444,10 @@ pub fn DocumentStudio(
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::search_text(&path, &query).await {
                 Ok(hits) => {
+                    if tab.try_with_untracked(|t| t.meta.file_path != path) != Some(false) {
+                        set_busy.try_set(false);
+                        return;
+                    }
                     let count = hits.len();
                     if let Some(first) = hits.first() {
                         let first_page = first.page_number;
@@ -7126,6 +7167,10 @@ pub fn DocumentStudio(
                                                             }
                                                             let page_w_pt = content.page_width_pt.max(1.0);
                                                             let page_h_pt = content.page_height_pt.max(1.0);
+                                                            let match_terms: Vec<String> = search_hits.with(|hits| hits.iter()
+                                                                .filter(|hit| hit.page_number == src_page)
+                                                                .flat_map(|hit| hit.matches.iter().map(|m| m.matched.clone()))
+                                                                .collect());
                                                             let spans = content.text_blocks.into_iter().map(|tb| {
                                                                 let fs_cqh = ((tb.font_size / page_h_pt) * 100.0).clamp(0.4, 25.0);
                                                                 let target_w_pt = tb.width * page_w_pt;
@@ -7155,7 +7200,13 @@ pub fn DocumentStudio(
                                                                 );
                                                                 let text_dir = if has_rtl_dominant(&tb.text) { "rtl" } else { "ltr" };
                                                                 view! {
-                                                                    <div class="pdf-text-span" dir=text_dir style=style_str>{tb.text}</div>
+                                                                    <div class="pdf-text-span" dir=text_dir style=style_str>{highlighted_text_parts(&tb.text, &match_terms).into_iter().map(|(text, matched)| {
+                                                                        if matched {
+                                                                            view! { <mark class="pdf-search-highlight">{text}</mark> }.into_any()
+                                                                        } else {
+                                                                            text.into_any()
+                                                                        }
+                                                                    }).collect_view()}</div>
                                                                 }
                                                             }).collect_view();
                                                             view! {
@@ -8376,25 +8427,26 @@ pub fn DocumentStudio(
                                                 <p style="color:var(--text-muted);font-size:12px">{move || i18n.t("studio.search.empty", "No search results yet.")}</p>
                                             }.into_any()
                                         } else {
-                                            hits.into_iter().map(|h| {
+                                            hits.into_iter().flat_map(|h| {
                                                 let pnum = h.page_number;
                                                 let match_count = h.match_count;
-                                                let snip = format!("…{}…", h.snippet);
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class="suggested-tile"
-                                                        style="align-items:flex-start;text-align:left"
-                                                        on:click=move |_| {
-                                                            if let Some(idx) = pages.with_untracked(|pl| pl.iter().position(|p| p.source_page == pnum)) {
-                                                                scroll_to_page(idx);
-                                                            }
-                                                        }
-                                                    >
-                                                        <strong>{move || i18n.tf("common.page_n_hits", "Page {page} ({count})", &[("page", &pnum.to_string()), ("count", &match_count.to_string())])}</strong>
-                                                        <span dir="auto" style="font-size:11px;color:var(--text-muted);unicode-bidi:plaintext">{snip}</span>
-                                                    </button>
-                                                }
+                                                // Older backends may only return a single legacy snippet.
+                                                let matches = if h.matches.is_empty() {
+                                                    vec![tauri_api::SearchMatch { before: h.snippet, matched: String::new(), after: String::new() }]
+                                                } else { h.matches };
+                                                matches.into_iter().map(move |m| {
+                                                    view! {
+                                                        <button type="button" class="suggested-tile" style="align-items:flex-start;text-align:left"
+                                                            on:click=move |_| {
+                                                                if let Some(idx) = pages.with_untracked(|pl| pl.iter().position(|p| p.source_page == pnum)) {
+                                                                    scroll_to_page(idx);
+                                                                }
+                                                            }>
+                                                            <strong>{move || i18n.tf("common.page_n_hits", "Page {page} ({count})", &[("page", &pnum.to_string()), ("count", &match_count.to_string())])}</strong>
+                                                            <span dir="auto" style="font-size:11px;color:var(--text-muted);unicode-bidi:plaintext">"…" {m.before} <mark class="search-result-match">{m.matched}</mark> {m.after} "…"</span>
+                                                        </button>
+                                                    }
+                                                })
                                             }).collect_view().into_any()
                                         }
                                     }}

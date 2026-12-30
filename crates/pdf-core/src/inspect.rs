@@ -179,10 +179,19 @@ pub fn extract_text(path: &Path, pages: Option<&[u32]>) -> Result<String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchMatch {
+    pub before: String,
+    pub matched: String,
+    pub after: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub page_number: u32,
     pub snippet: String,
     pub match_count: usize,
+    #[serde(default)]
+    pub matches: Vec<SearchMatch>,
 }
 
 pub fn search_text(path: &Path, query: &str) -> Result<Vec<SearchHit>> {
@@ -208,19 +217,38 @@ pub fn search_text(path: &Path, query: &str) -> Result<Vec<SearchHit>> {
             positioned
         };
         let (lower, byte_map) = crate::rtl::normalize_for_rtl_search(&page_text);
-        let count = lower.matches(&q).count();
-        if count > 0 {
-            let match_start = lower.find(&q).unwrap_or(0);
-            let match_end = (match_start + q.len()).min(lower.len());
-            let orig_match_start = byte_map.get(match_start).copied().unwrap_or(0);
-            let orig_match_end = byte_map.get(match_end).copied().unwrap_or(page_text.len());
-            let start = page_text.floor_char_boundary(orig_match_start.saturating_sub(45));
-            let end = page_text.ceil_char_boundary((orig_match_end + 65).min(page_text.len()));
-            let snippet = page_text[start..end].replace(['\r', '\n'], " ");
+        let matches: Vec<SearchMatch> = lower
+            .match_indices(&q)
+            .map(|(match_start, term)| {
+                let match_end = match_start + term.len();
+                let orig_match_start = byte_map[match_start];
+                // Case expansion can map multiple normalized bytes to one original character.
+                // Include that entire original character rather than returning an empty match.
+                let last_original = byte_map[match_end - 1];
+                let orig_match_end = byte_map[match_end].max(
+                    last_original
+                        + page_text[last_original..]
+                            .chars()
+                            .next()
+                            .unwrap()
+                            .len_utf8(),
+                );
+                let start = page_text.floor_char_boundary(orig_match_start.saturating_sub(45));
+                let end = page_text.ceil_char_boundary((orig_match_end + 65).min(page_text.len()));
+                let clean = |text: &str| text.replace(['\r', '\n'], " ");
+                SearchMatch {
+                    before: clean(&page_text[start..orig_match_start]),
+                    matched: clean(&page_text[orig_match_start..orig_match_end]),
+                    after: clean(&page_text[orig_match_end..end]),
+                }
+            })
+            .collect();
+        if let Some(first) = matches.first() {
             hits.push(SearchHit {
                 page_number: p,
-                snippet,
-                match_count: count,
+                snippet: format!("{}{}{}", first.before, first.matched, first.after),
+                match_count: matches.len(),
+                matches,
             });
         }
     }
