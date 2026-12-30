@@ -47,6 +47,7 @@
 - [See it](#see-it)
 - [Install](#install)
 - [SmartScreen and antivirus warnings](#smartscreen-and-antivirus-warnings)
+- [Linux: crash on exit with NVIDIA and Wayland](#linux-crash-on-exit-with-nvidia-and-wayland)
 - [What's inside](#whats-inside)
 - [CLI and MCP](#cli-and-mcp)
 - [Benchmarks](#benchmarks)
@@ -152,6 +153,22 @@ To confirm a download is genuine:
 
 - Check its SHA-256 hash against the matching `SHA256SUMS.txt` on the [GitHub Releases](https://github.com/TargetZero1/paperbat/releases/latest) page.
 - All source code and build configuration live openly in this repository under the MIT license.
+
+## Linux: crash on exit with NVIDIA and Wayland
+
+On some Linux systems using the proprietary NVIDIA driver and Wayland, WebKitGTK's GPU worker can crash when closing Paperbat (see [#94](https://github.com/TargetZero1/paperbat/issues/94)). If you encounter this specific crash, try starting Paperbat from a terminal with the DMA-BUF renderer disabled:
+
+```sh
+WEBKIT_DISABLE_DMABUF_RENDERER=1 paperbat
+```
+
+For an AppImage, replace `paperbat` with the path to the executable AppImage. The reporter confirmed that this workaround prevents the crash. It disables the DMA-BUF surface path, not Paperbat's CPU-based PDF rasterizer. If it does not help, a broader fallback disables WebKit GPU compositing:
+
+```sh
+WEBKIT_DISABLE_COMPOSITING_MODE=1 paperbat
+```
+
+These settings apply only to that launch and can affect UI compositing and scrolling performance. Do not set them globally for unaffected systems. The underlying WebKitGTK/driver shutdown fault is not fixed by either option; this is a temporary workaround.
 
 ## What's inside
 
