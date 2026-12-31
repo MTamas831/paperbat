@@ -59,6 +59,9 @@ fn write_unicode_pdf(path: &std::path::Path, text_utf16: &str) {
         "Type" => "Font",
         "Subtype" => "CIDFontType2",
         "BaseFont" => "Helvetica",
+        // An explicit half-em width gives the synthetic positioned fixture
+        // actual non-overlapping columns (PDF's default /DW is 1000).
+        "DW" => 500,
         "CIDSystemInfo" => dictionary! {
             "Registry" => Object::string_literal("Adobe"),
             "Ordering" => Object::string_literal("Identity"),
@@ -149,6 +152,223 @@ fn search_handles_unicode_case_expansion_without_panic() {
     let hits2 = search_text(&eszett_path, "straße").expect("search eszett");
     assert_eq!(hits2.len(), 1);
     assert!(hits2[0].snippet.contains("Straße"));
+}
+
+#[test]
+fn search_returns_distinct_contexts_for_repeated_unicode_matches() {
+    let path = temp_path("unicode_search_contexts.pdf");
+    write_unicode_pdf(&path, "İSTANBUL north. İstanbul south.");
+    let hits = search_text(&path, "i\u{0307}stanbul").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].match_count, 2);
+    let value = serde_json::to_value(&hits[0]).unwrap();
+    let contexts = value["matches"]
+        .as_array()
+        .expect("individual contexts per match");
+    assert_eq!(contexts.len(), 2);
+    assert_eq!(contexts[0]["matched"], "İSTANBUL");
+    assert_eq!(contexts[1]["matched"], "İstanbul");
+    assert!(contexts[0]["after"].as_str().unwrap().contains("north"));
+    assert!(contexts[1]["after"].as_str().unwrap().contains("south"));
+}
+
+fn write_positioned_unicode_pdf(path: &std::path::Path, runs: &[(&str, i32, i32)]) {
+    write_unicode_pdf(
+        path,
+        &runs.iter().map(|(text, _, _)| *text).collect::<String>(),
+    );
+    let mut doc = Document::load(path).unwrap();
+    let page = doc.get_pages()[&1];
+    let content = doc.get_and_decode_page_content(page).unwrap();
+    let encoded = content
+        .operations
+        .iter()
+        .find(|op| op.operator == "Tj")
+        .unwrap()
+        .operands[0]
+        .as_str()
+        .unwrap();
+    let mut operations = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+    ];
+    let mut pos = 0;
+    for &(run, x, y) in runs {
+        let n = 2 * run.chars().count();
+        operations.push(Operation::new(
+            "Tm",
+            vec![1.into(), 0.into(), 0.into(), 1.into(), x.into(), y.into()],
+        ));
+        operations.push(Operation::new(
+            "Tj",
+            vec![Object::String(
+                encoded[pos..pos + n].to_vec(),
+                lopdf::StringFormat::Hexadecimal,
+            )],
+        ));
+        pos += n;
+    }
+    operations.push(Operation::new("ET", vec![]));
+    doc.change_page_content(page, Content { operations }.encode().unwrap())
+        .unwrap();
+    doc.save(path).unwrap();
+}
+
+#[test]
+fn search_highlights_repeated_unicode_phrases_across_text_blocks() {
+    let path = temp_path("unicode_cross_block_search.pdf");
+    let runs = [
+        "prefix İSTANBUL",
+        "south tail",
+        "again İstanbul",
+        "south end",
+    ];
+    let terms = ["İSTANBUL", "south", "İstanbul", "south"];
+    let placed: Vec<_> = runs
+        .iter()
+        .enumerate()
+        .map(|(i, &text)| (text, 72, 720 - i as i32 * 25))
+        .collect();
+    write_positioned_unicode_pdf(&path, &placed);
+    let blocks = inspect_page_elements(&path, 1).unwrap().text_blocks;
+    assert_eq!(blocks.len(), 4);
+    let hits = search_text(&path, "i\u{0307}stanbul south").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].matches.len(), 2);
+    for (i, hit) in hits[0].matches.iter().enumerate() {
+        let value = serde_json::to_value(hit).unwrap();
+        let highlights = value["highlights"]
+            .as_array()
+            .expect("mapped highlight ranges");
+        assert_eq!(highlights.len(), 2);
+        for (j, span) in highlights.iter().enumerate() {
+            let b = &blocks[i * 2 + j];
+            assert_eq!(span["op_index"].as_u64().unwrap() as usize, b.op_index);
+            let start = span["start_byte"].as_u64().unwrap() as usize;
+            let end = span["end_byte"].as_u64().unwrap() as usize;
+            assert_eq!(&b.text[start..end], terms[i * 2 + j]);
+        }
+    }
+}
+
+#[test]
+fn search_highlight_follows_columns_and_never_joins_unrelated_table_cells() {
+    let path = temp_path("unicode_search_columns.pdf");
+    write_positioned_unicode_pdf(
+        &path,
+        &[
+            ("left first long sentence alpha", 72, 720),
+            ("right first long sentence alpha", 320, 720),
+            ("beta left second long sentence", 72, 695),
+            ("gamma right second long sentence", 320, 695),
+            ("left third long sentence", 72, 670),
+            ("right third long sentence", 320, 670),
+        ],
+    );
+    let blocks = inspect_page_elements(&path, 1).unwrap().text_blocks;
+    let hits = search_text(&path, "alpha beta").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].matches.len(), 1);
+    let spans = &hits[0].matches[0].highlights;
+    assert_eq!(spans.len(), 2);
+    for (span, expected) in spans.iter().zip(["alpha", "beta"]) {
+        let block = blocks
+            .iter()
+            .find(|block| block.op_index == span.op_index)
+            .unwrap();
+        assert_eq!(&block.text[span.start_byte..span.end_byte], expected);
+        assert!(block.x < 0.4, "must highlight the left column only");
+    }
+    let table = temp_path("unicode_search_table_cells.pdf");
+    write_positioned_unicode_pdf(&table, &[("left", 72, 720), ("right", 320, 720)]);
+    assert!(search_text(&table, "left right").unwrap().is_empty());
+}
+
+#[test]
+fn search_highlights_repeated_blocks_when_unrelated_page_text_differs() {
+    for (name, headers) in [
+        (
+            "literal_and_synthetic_pipes",
+            vec![
+                ("heading | unit", 72, 780),
+                ("left", 72, 745),
+                ("right", 320, 745),
+            ],
+        ),
+        (
+            "toc_internal_separator",
+            vec![
+                ("heading | unit", 72, 780),
+                ("entry", 72, 740),
+                (".....", 135, 740),
+                ("42", 210, 740),
+            ],
+        ),
+        (
+            "faux_bold_header",
+            vec![("heading", 72, 780), ("heading", 73, 780)],
+        ),
+    ] {
+        let path = temp_path(&format!("unicode_search_{name}.pdf"));
+        let mut runs = headers;
+        runs.extend([
+            ("prefix alpha", 72, 710),
+            ("beta suffix", 72, 685),
+            ("prefix alpha", 72, 650),
+            ("beta suffix", 72, 625),
+        ]);
+        write_positioned_unicode_pdf(&path, &runs);
+        let blocks = inspect_page_elements(&path, 1).unwrap().text_blocks;
+        let expected = &blocks[blocks.len() - 4..];
+        let hits = search_text(&path, "alpha beta").unwrap();
+        assert_eq!(hits.len(), 1, "{name}");
+        assert_eq!(hits[0].matches.len(), 2, "{name}");
+        for (i, hit) in hits[0].matches.iter().enumerate() {
+            assert_eq!(hit.highlights.len(), 2, "{name}, hit {i}");
+            for (j, span) in hit.highlights.iter().enumerate() {
+                let block = &expected[2 * i + j];
+                assert_eq!(span.op_index, block.op_index, "{name}");
+                assert_eq!(
+                    &block.text[span.start_byte..span.end_byte],
+                    ["alpha", "beta"][j]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn search_distinguishes_literal_pipes_and_deduplicates_visible_faux_bold_text() {
+    let path = temp_path("unicode_search_faux_bold_and_pipes.pdf");
+    write_positioned_unicode_pdf(
+        &path,
+        &[
+            ("heading | unit", 72, 780),
+            ("heading | unit", 73, 780),
+            ("left", 72, 745),
+            ("right", 320, 745),
+        ],
+    );
+    let blocks = inspect_page_elements(&path, 1).unwrap().text_blocks;
+    assert_eq!(blocks[0].text, "heading | unit");
+    let hits = search_text(&path, "heading | unit").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].matches.len(), 1, "one visible heading");
+    let spans = &hits[0].matches[0].highlights;
+    assert_eq!(spans.len(), 1);
+    let span = &spans[0];
+    assert_eq!(span.op_index, blocks[0].op_index);
+    assert_eq!(
+        &blocks[0].text[span.start_byte..span.end_byte],
+        "heading | unit"
+    );
+    let pipes = search_text(&path, "|").unwrap();
+    assert_eq!(
+        pipes[0].matches.len(),
+        1,
+        "only the actual glyph is a search hit"
+    );
+    assert!(search_text(&path, "left | right").unwrap().is_empty());
 }
 
 #[test]

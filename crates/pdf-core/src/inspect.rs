@@ -178,15 +178,235 @@ pub fn extract_text(path: &Path, pages: Option<&[u32]>) -> Result<String> {
     Ok(pages_text.join("\n"))
 }
 
+/// A range in the exact UTF-8 text of one inspected editable block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHighlight {
+    pub op_index: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchMatch {
+    pub before: String,
+    pub matched: String,
+    pub after: String,
+    #[serde(default)]
+    pub highlights: Vec<SearchHighlight>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub page_number: u32,
     pub snippet: String,
     pub match_count: usize,
+    #[serde(default)]
+    pub matches: Vec<SearchMatch>,
+}
+
+/// Match across line wraps without discarding the original byte offsets
+/// needed for snippets and exact highlight ranges.
+fn normalize_search(text: &str) -> (String, Vec<usize>) {
+    let (folded, folded_map) = crate::rtl::normalize_for_rtl_search(text);
+    let mut normalized = String::new();
+    let mut offsets = Vec::new();
+    let mut whitespace = false;
+    for (i, ch) in folded.char_indices() {
+        if ch.is_whitespace() {
+            if !whitespace {
+                normalized.push(' ');
+                offsets.push(folded_map[i]);
+            }
+            whitespace = true;
+        } else {
+            whitespace = false;
+            normalized.push(ch);
+            offsets.extend_from_slice(&folded_map[i..i + ch.len_utf8()]);
+        }
+    }
+    offsets.push(text.len());
+    (normalized, offsets)
+}
+
+/// Translate a normalized non-empty range into original UTF-8 boundaries.
+fn original_range(text: &str, map: &[usize], start: usize, end: usize) -> (usize, usize) {
+    let first = map[start];
+    let last = map[end - 1];
+    let last_end = last + text[last..].chars().next().unwrap().len_utf8();
+    (first, map[end].max(last_end))
+}
+
+/// Compact reading-order text while retaining a mapping to the normalized
+/// byte offsets. Whitespace can differ between positional extraction and
+/// editable block extraction. Ignore only the explicitly marked geometric
+/// separators, never a pipe actually present in PDF text.
+fn compact_text(text: &str, separator: Option<char>) -> (String, Vec<usize>) {
+    let mut compact = String::new();
+    let mut offsets = Vec::new();
+    for (i, ch) in text.char_indices() {
+        if !ch.is_whitespace() && Some(ch) != separator {
+            compact.push(ch);
+            offsets.extend(i..i + ch.len_utf8());
+        }
+    }
+    (compact, offsets)
+}
+
+struct BlockMap<'a> {
+    block: &'a crate::EditableTextBlock,
+    original_offsets: Vec<usize>,
+    compact_offsets: Vec<usize>,
+    start: usize,
+    end: usize,
+}
+
+/// Find the earliest and latest possible monotonic placements of the same
+/// ordered blocks. A block has a determined position only when these agree.
+/// Extra extracted text (e.g. duplicated glyphs or synthetic table separators)
+/// can be skipped without losing the identity of repeated later blocks.
+fn ordered_block_positions(
+    page: &str,
+    joined: &str,
+    maps: &[BlockMap<'_>],
+) -> Option<Vec<Option<usize>>> {
+    let mut starts = Vec::with_capacity(maps.len());
+    let mut cursor = 0;
+    for m in maps {
+        let compact = &joined[m.start..m.end];
+        let start = cursor + page[cursor..].find(compact)?;
+        starts.push(Some(start));
+        cursor = start + compact.len();
+    }
+    cursor = page.len();
+    for (m, start) in maps.iter().zip(&mut starts).rev() {
+        let compact = &joined[m.start..m.end];
+        let latest = page[..cursor].rfind(compact)?;
+        if *start != Some(latest) {
+            *start = None;
+        }
+        cursor = latest;
+    }
+    Some(starts)
+}
+
+/// Match actual block identities/ranges rather than marking every copy of a
+/// snippet's text in every block. Require unambiguous exact placements in the
+/// extracted page so unrelated columns or blocks cannot be highlighted.
+fn map_search_highlights(
+    page_folded: &str,
+    separator: Option<char>,
+    ranges: &[(usize, usize)],
+    blocks: &[crate::EditableTextBlock],
+) -> Vec<Vec<SearchHighlight>> {
+    let mut joined = String::new();
+    let mut maps = Vec::new();
+    for block in blocks {
+        let (folded, original_offsets) = normalize_search(&block.text);
+        let (compact, compact_offsets) = compact_text(&folded, None);
+        if compact.is_empty() {
+            continue;
+        }
+        let start = joined.len();
+        joined.push_str(&compact);
+        maps.push(BlockMap {
+            block,
+            original_offsets,
+            compact_offsets,
+            start,
+            end: joined.len(),
+        });
+    }
+    let (page_compact, page_offsets) = compact_text(page_folded, separator);
+    if page_compact != joined {
+        if let Some(positions) = ordered_block_positions(&page_compact, &joined, &maps) {
+            maps = maps
+                .into_iter()
+                .zip(positions)
+                .filter_map(|(mut m, position)| {
+                    let start = position?;
+                    m.end = start + (m.end - m.start);
+                    m.start = start;
+                    Some(m)
+                })
+                .collect();
+        } else {
+            // Some unusual PDFs have a different extraction order or missing
+            // block text. Retain only unique, non-overlapping exact placements.
+            let mut placements: Vec<_> = maps
+                .into_iter()
+                .filter_map(|mut m| {
+                    let compact = &joined[m.start..m.end];
+                    let start = page_compact.find(compact)?;
+                    if page_compact.rfind(compact) != Some(start) {
+                        return None;
+                    }
+                    m.start = start;
+                    m.end = start + compact.len();
+                    Some(m)
+                })
+                .collect();
+            placements.sort_by_key(|m| m.start);
+            let occupied: Vec<_> = placements.iter().map(|m| (m.start, m.end)).collect();
+            let mut previous_end = 0;
+            maps = placements
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, m)| {
+                    let overlaps_earlier = previous_end > m.start;
+                    previous_end = previous_end.max(m.end);
+                    let overlaps_later =
+                        occupied.get(i + 1).is_some_and(|&(start, _)| start < m.end);
+                    (!overlaps_earlier && !overlaps_later).then_some(m)
+                })
+                .collect();
+        }
+    }
+    ranges
+        .iter()
+        .map(|&(start, end)| {
+            let compact_start = page_offsets.partition_point(|&offset| offset < start);
+            let compact_end = page_offsets.partition_point(|&offset| offset < end);
+            let first = maps.partition_point(|m| m.end <= compact_start);
+            let mut covered = compact_start;
+            let mut highlights = Vec::new();
+            for m in maps[first..].iter().take_while(|m| m.start < compact_end) {
+                let start = compact_start.max(m.start);
+                let end = compact_end.min(m.end);
+                if start >= end {
+                    continue;
+                }
+                if start != covered {
+                    // Incomplete/ambiguous mapping: don't highlight half of
+                    // a phrase or a block unrelated to the matched position.
+                    return Vec::new();
+                }
+                let normalized_start = m.compact_offsets[start - m.start];
+                let normalized_end = m.compact_offsets[end - m.start - 1] + 1;
+                let (start_byte, end_byte) = original_range(
+                    &m.block.text,
+                    &m.original_offsets,
+                    normalized_start,
+                    normalized_end,
+                );
+                highlights.push(SearchHighlight {
+                    op_index: m.block.op_index,
+                    start_byte,
+                    end_byte,
+                });
+                covered = end;
+            }
+            if covered == compact_end {
+                highlights
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
 }
 
 pub fn search_text(path: &Path, query: &str) -> Result<Vec<SearchHit>> {
-    let (q, _) = crate::rtl::normalize_for_rtl_search(query.trim());
+    let (q, _) = normalize_search(query.trim());
+    let q = q.trim();
     if q.is_empty() {
         return Ok(Vec::new());
     }
@@ -195,32 +415,61 @@ pub fn search_text(path: &Path, query: &str) -> Result<Vec<SearchHit>> {
     let total = page_map.len() as u32;
     let mut hits = Vec::new();
     for p in 1..=total {
-        let positioned = page_map
+        let (positioned, separator) = page_map
             .get(&p)
-            .map(|id| crate::layout::extract_page_text(&doc, *id))
+            .map(|id| crate::layout::extract_page_search_text(&doc, *id, q))
             .unwrap_or_default();
-        let page_text = if positioned.trim().is_empty() {
+        let (page_text, separator) = if positioned.trim().is_empty() {
             match doc.extract_text(&[p]) {
-                Ok(raw) => crate::rtl::fix_rtl_text(&raw),
+                Ok(raw) => (crate::rtl::fix_rtl_text(&raw), None),
                 Err(_) => continue,
             }
         } else {
-            positioned
+            (positioned, separator)
         };
-        let (lower, byte_map) = crate::rtl::normalize_for_rtl_search(&page_text);
-        let count = lower.matches(&q).count();
-        if count > 0 {
-            let match_start = lower.find(&q).unwrap_or(0);
-            let match_end = (match_start + q.len()).min(lower.len());
-            let orig_match_start = byte_map.get(match_start).copied().unwrap_or(0);
-            let orig_match_end = byte_map.get(match_end).copied().unwrap_or(page_text.len());
-            let start = page_text.floor_char_boundary(orig_match_start.saturating_sub(45));
-            let end = page_text.ceil_char_boundary((orig_match_end + 65).min(page_text.len()));
-            let snippet = page_text[start..end].replace(['\r', '\n'], " ");
+        let (lower, byte_map) = normalize_search(&page_text);
+        let ranges: Vec<_> = lower
+            .match_indices(q)
+            .map(|(start, term)| (start, start + term.len()))
+            .collect();
+        if ranges.is_empty() {
+            continue;
+        }
+        let blocks = page_map
+            .get(&p)
+            .and_then(|id| crate::edit_in_place::search_text_blocks(&doc, *id, p).ok())
+            .unwrap_or_default();
+        let highlights = map_search_highlights(&lower, separator, &ranges, &blocks);
+        let matches: Vec<SearchMatch> = ranges
+            .into_iter()
+            .zip(highlights)
+            .map(|((match_start, match_end), highlights)| {
+                let (orig_match_start, orig_match_end) =
+                    original_range(&page_text, &byte_map, match_start, match_end);
+                let start = page_text.floor_char_boundary(orig_match_start.saturating_sub(45));
+                let end = page_text.ceil_char_boundary((orig_match_end + 65).min(page_text.len()));
+                let clean = |text: &str| {
+                    let text = text.replace(['\r', '\n'], " ");
+                    if let Some(marker) = separator {
+                        text.replace(marker, "|")
+                    } else {
+                        text
+                    }
+                };
+                SearchMatch {
+                    before: clean(&page_text[start..orig_match_start]),
+                    matched: clean(&page_text[orig_match_start..orig_match_end]),
+                    after: clean(&page_text[orig_match_end..end]),
+                    highlights,
+                }
+            })
+            .collect();
+        if let Some(first) = matches.first() {
             hits.push(SearchHit {
                 page_number: p,
-                snippet,
-                match_count: count,
+                snippet: format!("{}{}{}", first.before, first.matched, first.after),
+                match_count: matches.len(),
+                matches,
             });
         }
     }

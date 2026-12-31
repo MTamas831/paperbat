@@ -469,7 +469,29 @@ fn push_visual_rtl_frag(out: &mut String, text: &str) {
     }
 }
 
-fn assemble_line(mut frags: Vec<&TextFragment>) -> String {
+#[derive(Clone, Copy)]
+struct LineAssembly {
+    gap_separator: char,
+    dedup_overprint: bool,
+}
+
+const EXTRACT_ASSEMBLY: LineAssembly = LineAssembly {
+    gap_separator: '|',
+    dedup_overprint: false,
+};
+
+fn assemble_line(mut frags: Vec<&TextFragment>, assembly: LineAssembly) -> String {
+    if assembly.dedup_overprint {
+        // The editable text layer coalesces identical near-overlapping draws
+        // used by PDF producers for faux bold. Search should count the same
+        // visible text once, rather than synthesizing two unselectable hits.
+        frags.sort_by(|a, b| a.x.total_cmp(&b.x));
+        frags.dedup_by(|current, previous| {
+            current.text == previous.text
+                && (current.x - previous.x).abs() <= previous.font_size * 0.18
+                && (current.y - previous.y).abs() <= previous.font_size * 0.18
+        });
+    }
     let non_space: Vec<&TextFragment> = frags.iter().copied().filter(|f| !f.is_space).collect();
     if non_space.is_empty() {
         return String::new();
@@ -501,7 +523,8 @@ fn assemble_line(mut frags: Vec<&TextFragment>) -> String {
                     if !line.ends_with(' ') {
                         line.push(' ');
                     }
-                    line.push_str("| ");
+                    line.push(assembly.gap_separator);
+                    line.push(' ');
                 } else if !line.ends_with(' ') && !frag.text.starts_with(' ') {
                     let boundary_space = !has_explicit_space
                         && line.chars().last().is_some_and(|a| {
@@ -617,11 +640,9 @@ fn assemble_line(mut frags: Vec<&TextFragment>) -> String {
                     if !line.ends_with(' ') {
                         line.push(' ');
                     }
-                    line.push_str("| ");
-                } else if !line.ends_with(' ')
-                    && !frag.text.starts_with(' ')
-                    && gap > size * 0.4
-                {
+                    line.push(assembly.gap_separator);
+                    line.push(' ');
+                } else if !line.ends_with(' ') && !frag.text.starts_with(' ') && gap > size * 0.4 {
                     line.push(' ');
                 }
             }
@@ -686,7 +707,8 @@ fn assemble_line(mut frags: Vec<&TextFragment>) -> String {
                 if !line.ends_with(' ') {
                     line.push(' ');
                 }
-                line.push_str("| ");
+                line.push(assembly.gap_separator);
+                line.push(' ');
             } else if !line.ends_with(' ') && !frag.text.starts_with(' ') {
                 let boundary_space = !has_explicit_space
                     && line.chars().last().is_some_and(|a| {
@@ -720,7 +742,7 @@ fn assemble_line(mut frags: Vec<&TextFragment>) -> String {
     }
 }
 
-fn fragments_to_lines(fragments: &[TextFragment]) -> Vec<String> {
+fn fragments_to_lines(fragments: &[TextFragment], assembly: LineAssembly) -> Vec<String> {
     let mut sorted: Vec<&TextFragment> = fragments.iter().collect();
     sorted.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap_or(std::cmp::Ordering::Equal));
     let mut lines: Vec<(f32, Vec<&TextFragment>)> = Vec::new();
@@ -734,7 +756,7 @@ fn fragments_to_lines(fragments: &[TextFragment]) -> Vec<String> {
     lines.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     lines
         .into_iter()
-        .map(|(_, group)| assemble_line(group))
+        .map(|(_, group)| assemble_line(group, assembly))
         .filter(|l| !l.is_empty())
         .collect()
 }
@@ -776,7 +798,11 @@ fn column_split(fragments: &[TextFragment]) -> Option<f32> {
     }
 }
 
-fn ordered_lines(fragments: &[TextFragment], page_rtl: bool) -> Vec<String> {
+fn ordered_lines(
+    fragments: &[TextFragment],
+    page_rtl: bool,
+    assembly: LineAssembly,
+) -> Vec<String> {
     if let Some(split_x) = column_split(fragments) {
         let (left, right): (Vec<TextFragment>, Vec<TextFragment>) = fragments
             .iter()
@@ -787,35 +813,92 @@ fn ordered_lines(fragments: &[TextFragment], page_rtl: bool) -> Vec<String> {
         } else {
             (left, right)
         };
-        let mut lines = ordered_lines(&first, page_rtl);
-        lines.extend(ordered_lines(&second, page_rtl));
+        let mut lines = ordered_lines(&first, page_rtl, assembly);
+        lines.extend(ordered_lines(&second, page_rtl, assembly));
         lines
     } else {
-        fragments_to_lines(fragments)
+        fragments_to_lines(fragments, assembly)
     }
+}
+
+/// Order already merged text blocks using the same column split and baseline
+/// grouping as positional text extraction. This lets search verify a mapping
+/// from the extracted reading-order text to the selectable text layer.
+pub(crate) fn reading_order_indices(fragments: &[TextFragment]) -> Vec<usize> {
+    fn walk(fragments: &[TextFragment], ids: &[usize], page_rtl: bool, out: &mut Vec<usize>) {
+        let local: Vec<TextFragment> = ids.iter().map(|&i| fragments[i].clone()).collect();
+        if let Some(split) = column_split(&local) {
+            let (left, right): (Vec<_>, Vec<_>) = ids
+                .iter()
+                .copied()
+                .partition(|&i| fragments[i].x + fragments[i].width / 2.0 < split);
+            if !left.is_empty() && !right.is_empty() {
+                let (first, second) = if page_rtl {
+                    (right, left)
+                } else {
+                    (left, right)
+                };
+                walk(fragments, &first, page_rtl, out);
+                walk(fragments, &second, page_rtl, out);
+                return;
+            }
+        }
+        let mut ids = ids.to_vec();
+        ids.sort_by(|&a, &b| fragments[b].y.total_cmp(&fragments[a].y));
+        let mut rows: Vec<(f32, Vec<usize>)> = Vec::new();
+        for i in ids {
+            let f = &fragments[i];
+            let tol = (f.font_size * 0.4).max(2.0);
+            if let Some((_, row)) = rows.iter_mut().find(|(y, _)| (*y - f.y).abs() <= tol) {
+                row.push(i);
+            } else {
+                rows.push((f.y, vec![i]));
+            }
+        }
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, mut row) in rows {
+            let all: String = row.iter().map(|&i| fragments[i].text.as_str()).collect();
+            let rtl = is_rtl_dominant(&all);
+            row.sort_by(|&a, &b| {
+                let x = fragments[a].x.total_cmp(&fragments[b].x);
+                if rtl { x.reverse() } else { x }
+            });
+            out.extend(row);
+        }
+    }
+    let all: String = fragments.iter().map(|f| f.text.as_str()).collect();
+    let mut out = Vec::with_capacity(fragments.len());
+    walk(
+        fragments,
+        &(0..fragments.len()).collect::<Vec<_>>(),
+        is_rtl_dominant(&all),
+        &mut out,
+    );
+    out
 }
 
 /// Assemble positioned fragments into reading-order text.
 pub fn fragments_to_text(fragments: &[TextFragment]) -> String {
-    fragments_to_text_in_page(fragments, None)
+    fragments_to_text_in_page(fragments, None, EXTRACT_ASSEMBLY)
 }
 
-fn fragments_to_text_in_page(fragments: &[TextFragment], page_width: Option<f32>) -> String {
+fn fragments_to_text_in_page(
+    fragments: &[TextFragment],
+    page_width: Option<f32>,
+    assembly: LineAssembly,
+) -> String {
     if fragments.is_empty() {
         return String::new();
     }
     let all: String = fragments.iter().map(|f| f.text.as_str()).collect();
     // Fragments far outside the page box mean positions cannot be trusted
     // for column detection; fall back to plain line grouping.
-    let positions_sane = page_width.is_none_or(|w| {
-        fragments
-            .iter()
-            .all(|f| f.x >= -50.0 && f.x <= w + 50.0)
-    });
+    let positions_sane =
+        page_width.is_none_or(|w| fragments.iter().all(|f| f.x >= -50.0 && f.x <= w + 50.0));
     if positions_sane {
-        ordered_lines(fragments, is_rtl_dominant(&all)).join("\n")
+        ordered_lines(fragments, is_rtl_dominant(&all), assembly).join("\n")
     } else {
-        fragments_to_lines(fragments).join("\n")
+        fragments_to_lines(fragments, assembly).join("\n")
     }
 }
 
@@ -825,7 +908,39 @@ pub fn extract_page_text(doc: &Document, page_id: ObjectId) -> String {
     fragments_to_text_in_page(
         &extract_page_fragments(doc, page_id),
         (page_width > 0.0).then_some(page_width),
+        EXTRACT_ASSEMBLY,
     )
+}
+
+/// The ordinary extractor displays geometric gaps as pipes. Search needs to
+/// distinguish those synthetic separators from actual pipe glyphs, including
+/// after bidi reordering. Use a neutral marker that occurs in neither the
+/// extracted fragments nor the query. Only search consumes it; snippets
+/// restore the usual pipe display, and public text extraction is unchanged.
+pub(crate) fn extract_page_search_text(
+    doc: &Document,
+    page_id: ObjectId,
+    query: &str,
+) -> (String, Option<char>) {
+    let (page_width, _) = crate::page::displayed_size(doc, page_id);
+    let fragments = extract_page_fragments(doc, page_id);
+    let used: HashSet<char> = fragments
+        .iter()
+        .flat_map(|f| f.text.chars())
+        .chain(query.chars())
+        .collect();
+    let separator = std::iter::once('\u{fffc}')
+        .chain((0x1f300..=0x1f5ff).filter_map(char::from_u32))
+        .find(|c| unicode_bidi::bidi_class(*c) == BidiClass::ON && !used.contains(c));
+    let text = fragments_to_text_in_page(
+        &fragments,
+        (page_width > 0.0).then_some(page_width),
+        LineAssembly {
+            gap_separator: separator.unwrap_or('|'),
+            dedup_overprint: true,
+        },
+    );
+    (text, separator)
 }
 
 #[cfg(test)]

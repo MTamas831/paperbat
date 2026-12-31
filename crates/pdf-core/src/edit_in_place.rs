@@ -1709,6 +1709,32 @@ pub fn inspect_page_elements(path: &Path, page_1based: u32) -> Result<PageEditab
     Ok(content)
 }
 
+/// Text blocks in reading order, retaining the exact operation index and text
+/// exposed to the selectable viewer layer. No PDF reload is needed for search.
+pub(crate) fn search_text_blocks(
+    doc: &Document,
+    page_id: ObjectId,
+    page: u32,
+) -> Result<Vec<EditableTextBlock>> {
+    let (content, lines) = inspect_page_internal(doc, page_id, page)?;
+    let fragments: Vec<crate::layout::TextFragment> = lines
+        .iter()
+        .map(|line| crate::layout::TextFragment {
+            text: line.text.clone(),
+            x: line.x0,
+            y: line.y_baseline,
+            width: line.x1 - line.x0,
+            font_size: line.eff_size,
+            is_space: line.text.trim().is_empty(),
+        })
+        .collect();
+    let order = crate::layout::reading_order_indices(&fragments);
+    Ok(order
+        .into_iter()
+        .map(|i| content.text_blocks[i].clone())
+        .collect())
+}
+
 pub(crate) fn estimate_text_width(text: &str, size: f32, family: &str, is_bold: bool) -> f32 {
     text.chars()
         .map(|ch| fallback_char_width_em(ch, family, is_bold) / 1000.0 * size)

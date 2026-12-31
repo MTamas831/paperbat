@@ -3132,6 +3132,17 @@ kbd,
   unicode-bidi: isolate;
 }
 
+/* Highlight the rasterized glyphs without making the selectable overlay text visible. */
+.pdf-search-highlight {
+  color: transparent;
+  background: rgba(250, 204, 21, 0.42);
+}
+.search-result-match {
+  color: var(--text-primary);
+  background: rgba(250, 204, 21, 0.35);
+  font-weight: 600;
+}
+
 .pdf-text-span[dir="rtl"] {
   font-variant-ligatures: normal;
 }
